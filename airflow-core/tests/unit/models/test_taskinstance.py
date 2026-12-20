@@ -81,6 +81,7 @@ from airflow.models.taskinstance import (
     clear_loop_task_instances,
     clear_task_instances,
     find_relevant_relatives,
+    update_deadlines_on_clear,
 )
 from airflow.models.taskreschedule import TaskReschedule
 from airflow.models.trigger import Trigger
@@ -107,11 +108,12 @@ from airflow.sdk import (
 )
 from airflow.sdk.api.datamodels._generated import AssetEventResponse, AssetResponse
 from airflow.sdk.definitions._internal.loop import create_loop
-from airflow.sdk.definitions.callback import AsyncCallback
+from airflow.sdk.definitions.callback import AsyncCallback, SyncCallback
 from airflow.sdk.definitions.deadline import (
     DAGRUN_CREATED_TIMING,
     DAGRUN_QUEUED_TIMING,
     BaseDeadlineReference,
+    DeadlineAlert,
     DeadlineReference,
     VariableInterval,
 )
@@ -135,6 +137,7 @@ from airflow.ti_deps.deps.ready_to_reschedule import ReadyToRescheduleDep
 from airflow.ti_deps.deps.trigger_rule_dep import TriggerRuleDep, _UpstreamTIStates
 from airflow.timetables.simple import PartitionedAtRuntime
 from airflow.utils.session import create_session, provide_session
+from airflow.utils.sqlalchemy import with_row_locks
 from airflow.utils.state import DagRunState, State, TaskInstanceState
 from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
@@ -5813,6 +5816,107 @@ async def empty_callback_for_deadline():
     pass
 
 
+@pytest.fixture
+def filtered_deadline_run(testing_dag_bundle, session):
+    alerts = []
+    for name, reference in (
+        ("created", DeadlineReference.DAGRUN_LOGICAL_DATE),
+        ("fixed", DeadlineReference.FIXED_DATETIME(DEFAULT_DATE)),
+        ("started", DeadlineReference.DAGRUN_EXECUTION_STARTED),
+    ):
+        alert = DeadlineAlert(
+            reference, datetime.timedelta(hours=1), SyncCallback("classpath.notify"), name=name
+        )
+        alert._set_run_type_filter(["scheduled"])
+        alerts.append(alert)
+    with DAG("clear_filtered_deadlines", schedule="@daily", deadline=alerts) as dag:
+        EmptyOperator(task_id="task")
+    scheduler_dag = sync_dag_to_db(dag, session=session)
+    run = scheduler_dag.create_dagrun(
+        run_id="scheduled__original",
+        run_type=DagRunType.SCHEDULED,
+        state=DagRunState.RUNNING,
+        logical_date=DEFAULT_DATE,
+        run_after=DEFAULT_DATE,
+        start_date=DEFAULT_DATE,
+        triggered_by=DagRunTriggeredByType.TEST,
+        session=session,
+    )
+    session.flush()
+    assert len(run.deadlines) == 3
+    return run
+
+
+@pytest.mark.parametrize("target", [DagRunState.QUEUED, DagRunState.RUNNING])
+def test_clear_prunes_excluded_deadlines_and_preserves_misses(filtered_deadline_run, session, target):
+    run = filtered_deadline_run
+    run.state = DagRunState.FAILED
+    run.run_type = DagRunType.BACKFILL_JOB
+    missed = next(d for d in run.deadlines if d.deadline_alert.name == "fixed")
+    missed.missed = True
+    callback_ids = [d.callback_id for d in run.deadlines]
+    session.flush()
+
+    clear_task_instances(run.task_instances, session=session, dag_run_state=target)
+    session.expire_all()
+    assert run.deadlines == [missed]
+    assert session.scalars(select(Callback.id).where(Callback.id.in_(callback_ids))).all() == [
+        missed.callback_id
+    ]
+
+
+@pytest.mark.parametrize("use_latest", [False, True])
+def test_clear_uses_linked_filter_for_existing_deadlines(filtered_deadline_run, session, use_latest):
+    run = filtered_deadline_run
+    run.state = DagRunState.FAILED
+    original_ids = {d.id for d in run.deadlines if d.deadline_alert.name != "started"}
+    session.flush()
+    alerts = []
+    for reference in (DeadlineReference.DAGRUN_LOGICAL_DATE, DeadlineReference.DAGRUN_EXECUTION_STARTED):
+        alert = DeadlineAlert(reference, datetime.timedelta(hours=1), SyncCallback("classpath.notify"))
+        alert._set_run_type_filter(["backfill"])
+        alerts.append(alert)
+    with DAG(run.dag_id, schedule="@daily", deadline=alerts) as dag:
+        EmptyOperator(task_id="task")
+    sync_dag_to_db(dag, session=session)
+    session.flush()
+
+    clear_task_instances(
+        run.task_instances,
+        session=session,
+        dag_run_state=DagRunState.RUNNING,
+        run_on_latest_version=use_latest,
+    )
+    session.expire_all()
+    assert original_ids.issubset({d.id for d in run.deadlines})
+    assert len(run.deadlines) == (2 if use_latest else 3)
+
+
+def test_clear_locks_filtered_deadlines_before_deleting_callbacks(filtered_deadline_run, session):
+    if session.get_bind().dialect.name == "sqlite":
+        pytest.skip("SQLite does not support SKIP LOCKED")
+
+    run = filtered_deadline_run
+    run.run_type = DagRunType.BACKFILL_JOB
+    session.commit()
+    run_id = run.id
+    claim = select(Deadline).where(Deadline.dagrun_id == run_id, ~Deadline.missed)
+    with create_session(scoped=False) as scheduler:
+        missed = scheduler.scalars(claim).first()
+        missed.handle_miss(scheduler)
+        missed_id, callback_id = missed.id, missed.callback_id
+
+    with assert_queries_count(1):
+        update_deadlines_on_clear(run, session=session)
+    with create_session(scoped=False) as scheduler:
+        available = with_row_locks(claim, of=Deadline, session=scheduler, skip_locked=True, key_share=False)
+        assert not scheduler.scalars(available).all()
+    session.flush()
+    session.expire_all()
+    assert [d.id for d in run.deadlines] == [missed_id]
+    assert session.get(Callback, callback_id) is not None
+
+
 @pytest.mark.parametrize(
     "use_variable_interval",
     [
@@ -6204,14 +6308,16 @@ def test_clear_task_instances_skips_deadline_with_unresolvable_interval(dag_make
 
 
 @pytest.mark.parametrize(
-    ("timing", "should_recalculate"),
+    ("timing", "run_types", "should_recalculate"),
     [
-        pytest.param(DAGRUN_QUEUED_TIMING, True, id="queued"),
-        pytest.param(DAGRUN_CREATED_TIMING, False, id="created"),
+        pytest.param(DAGRUN_QUEUED_TIMING, None, True, id="queued"),
+        pytest.param(DAGRUN_CREATED_TIMING, None, False, id="created"),
+        pytest.param(DAGRUN_QUEUED_TIMING, ["manual"], True, id="included"),
+        pytest.param(DAGRUN_QUEUED_TIMING, ["scheduled"], False, id="excluded"),
     ],
 )
 def test_clear_task_instances_recalculates_custom_queued_deadlines(
-    dag_maker, session, monkeypatch, timing, should_recalculate
+    dag_maker, session, monkeypatch, timing, run_types, should_recalculate
 ):
     """Test that clearing tasks recalculates custom deadlines registered as queued-anchored."""
     # An offset of its own, so the new deadline can only come from the reference's own evaluation
@@ -6255,6 +6361,7 @@ def test_clear_task_instances_recalculates_custom_queued_deadlines(
         reference=reference,
         interval=serialize(interval),
         callback_def=serialize(AsyncCallback(empty_callback_for_deadline)),
+        run_type_filter=run_types,
     )
     session.add(deadline_alert)
     session.flush()
@@ -6277,7 +6384,9 @@ def test_clear_task_instances_recalculates_custom_queued_deadlines(
     dag_run = session.scalar(select(DagRun).where(DagRun.id == dag_run.id))
     deadline = session.scalar(select(Deadline).where(Deadline.dagrun_id == dag_run.id))
 
-    if should_recalculate:
+    if run_types is not None and dag_run.run_type not in run_types:
+        assert deadline is None
+    elif should_recalculate:
         assert deadline.deadline_time == dag_run.queued_at + offset + interval
     else:
         assert deadline.deadline_time == original_deadline_time

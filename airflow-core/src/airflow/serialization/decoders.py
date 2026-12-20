@@ -393,12 +393,14 @@ def decode_deadline_alert(encoded_data: dict) -> SerializedDeadlineAlert:
         )
 
     interval = _decode_deadline_interval(raw_interval)
+    run_types = data.get(DeadlineAlertFields.RUN_TYPE_FILTER)
 
     return SerializedDeadlineAlert(
         reference=reference,
         interval=interval,
         callback=_decode_deadline_callback(data[DeadlineAlertFields.CALLBACK]),
         name=data.get(DeadlineAlertFields.NAME),
+        run_type_filter=frozenset(run_types) if run_types is not None else None,
     )
 
 
@@ -408,14 +410,7 @@ def decode_deadline_alert_model(deadline_alert: DeadlineAlertModel) -> Serialize
 
     :meta private:
     """
-    return decode_deadline_alert(
-        {
-            DeadlineAlertFields.NAME: deadline_alert.name,
-            DeadlineAlertFields.REFERENCE: deadline_alert.reference,
-            DeadlineAlertFields.INTERVAL: deadline_alert.interval,
-            DeadlineAlertFields.CALLBACK: deadline_alert.callback_def,
-        }
-    )
+    return decode_deadline_alert(deadline_alert.get_definition())
 
 
 def resolve_deadline_alert_interval(

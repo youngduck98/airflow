@@ -216,6 +216,8 @@ class TestDeadlineAlert:
         )
         assert not alert1.matches_definition(different_callback)
 
+        alert2.run_type_filter = ["scheduled"]
+        assert not alert1.matches_definition(alert2)
         assert alert1.matches_definition("not a deadline alert") is NotImplemented
 
     def test_deadline_alert_reference_class_property(self, deadline_alert_orm):

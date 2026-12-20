@@ -531,8 +531,11 @@ def test_serialize_deserialize_connection():
     ],
 )
 def test_serialize_deserialize_deadline_alert(reference, alert_class, interval, expected_interval):
-    public_deadline_alert_fields = {
-        field.lower() for field in vars(DeadlineAlertFields) if not field.startswith("_")
+    required_fields = {
+        DeadlineAlertFields.NAME,
+        DeadlineAlertFields.REFERENCE,
+        DeadlineAlertFields.INTERVAL,
+        DeadlineAlertFields.CALLBACK,
     }
     original = alert_class(
         reference=reference,
@@ -543,12 +546,31 @@ def test_serialize_deserialize_deadline_alert(reference, alert_class, interval, 
     # Use BaseSerialization like assets do
     serialized = BaseSerialization.serialize(original)
     assert serialized[Encoding.TYPE] == DAT.DEADLINE_ALERT
-    assert set(serialized[Encoding.VAR].keys()) == public_deadline_alert_fields
+    assert set(serialized[Encoding.VAR]) == required_fields
 
     deserialized = BaseSerialization.deserialize(serialized)
     assert deserialized.reference.serialize_reference() == reference.serialize_reference()
     assert deserialized.interval == expected_interval
     assert deserialized.callback == original.callback
+
+
+def test_deadline_run_type_filter_round_trip():
+    alert = DeadlineAlert(
+        reference=DeadlineReference.DAGRUN_QUEUED_AT,
+        interval=timedelta(hours=1),
+        callback=AsyncCallback(empty_callback_for_deadline),
+    )
+    alert._set_run_type_filter(["scheduled", "manual", "scheduled"])
+    encoded = BaseSerialization.serialize(alert)
+    assert encoded[Encoding.VAR]["run_type_filter"] == ["manual", "scheduled"]
+    decoded = BaseSerialization.deserialize(encoded)
+    assert decoded.run_type_filter == frozenset({"manual", "scheduled"})
+    assert BaseSerialization.serialize(decoded) == encoded
+
+    del alert._run_type_filter  # Older SDKs have no filter attribute.
+    legacy = BaseSerialization.serialize(alert)
+    assert "run_type_filter" not in legacy[Encoding.VAR]
+    assert BaseSerialization.deserialize(legacy).run_type_filter is None
 
 
 def test_deserialize_deadline_alert_none_interval_raises():

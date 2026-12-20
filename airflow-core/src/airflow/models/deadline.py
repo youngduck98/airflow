@@ -293,7 +293,8 @@ class Deadline(Base):
         )
 
         for deadline in session.scalars(stmt).all():
-            session.delete(deadline)
+            if deadline not in session.deleted:
+                session.delete(deadline)
 
     def handle_miss(self, session: Session):
         """Handle a missed deadline by queueing the callback."""

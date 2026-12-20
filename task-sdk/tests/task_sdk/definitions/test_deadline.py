@@ -44,6 +44,28 @@ TEST_DEADLINE_CALLBACK = AsyncCallback(TEST_CALLBACK_PATH, kwargs=TEST_CALLBACK_
 
 
 class TestDeadlineAlert:
+    @pytest.mark.parametrize("run_types", [[], set(), "scheduled", ["unknown"]])
+    def test_rejects_invalid_run_type_filter(self, run_types):
+        alert = DeadlineAlert(DeadlineReference.DAGRUN_QUEUED_AT, timedelta(hours=1), TEST_DEADLINE_CALLBACK)
+        with pytest.raises(ValueError, match="run_type_filter|DagRunType"):
+            alert._set_run_type_filter(run_types)
+
+    def test_run_type_filter_equality_and_hash(self):
+        def build_alert(run_types):
+            alert = DeadlineAlert(
+                DeadlineReference.DAGRUN_QUEUED_AT, timedelta(hours=1), TEST_DEADLINE_CALLBACK
+            )
+            alert._set_run_type_filter(run_types)
+            return alert
+
+        alert = build_alert(["scheduled", "manual", "scheduled"])
+        assert alert._run_type_filter == frozenset({"manual", "scheduled"})
+        assert alert == build_alert(["manual", "scheduled"])
+        assert (
+            len({alert, build_alert(["manual", "scheduled"]), build_alert(["manual"]), build_alert(None)})
+            == 3
+        )
+
     class SubclassedCallback(SyncCallback):
         """Stand-in for a Dag author's own Callback subclass, which DeadlineAlert must reject."""
 

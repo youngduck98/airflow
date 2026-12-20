@@ -31,7 +31,7 @@ from airflow.sdk.definitions.variable import Variable
 from airflow.sdk.exceptions import AirflowRuntimeError, RemovedInAirflow4Warning
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Collection
     from typing import TypeAlias
 
 logger = logging.getLogger(__name__)
@@ -235,6 +235,17 @@ class DeadlineAlert:
         self.reference = reference
         self.interval = interval
         self.name = name
+        self._run_type_filter: frozenset[str] | None = None
+
+    def _set_run_type_filter(self, run_types: Collection[str] | None) -> None:
+        from airflow.sdk.api.datamodels._generated import DagRunType
+
+        if run_types is None:
+            self._run_type_filter = None
+        elif isinstance(run_types, str) or not run_types:
+            raise ValueError("run_type_filter must be a non-empty collection of run types.")
+        else:
+            self._run_type_filter = frozenset(DagRunType(value).value for value in run_types)
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, DeadlineAlert):
@@ -243,6 +254,7 @@ class DeadlineAlert:
             isinstance(self.reference, type(other.reference))
             and self.interval == other.interval
             and self.callback == other.callback
+            and self._run_type_filter == other._run_type_filter
         )
 
     def __hash__(self) -> int:
@@ -251,6 +263,7 @@ class DeadlineAlert:
                 type(self.reference).__name__,
                 self.interval,
                 self.callback,
+                self._run_type_filter,
             )
         )
 
