@@ -2298,6 +2298,24 @@ def test_build_diff_reports_deadline_lists_as_one_stable_change() -> None:
     assert change["impact"] == "execution"
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({}, {"run_type_filter": None}),
+        (
+            {"run_type_filter": ["scheduled", "manual", "manual"]},
+            {"run_type_filter": ["manual", "scheduled"]},
+        ),
+    ],
+)
+def test_deadline_diff_ignores_equivalent_run_type_filters(before, after):
+    base = _build_payload(tasks=[])
+    target = _build_payload(tasks=[])
+    base["dag"]["deadline"] = [before]
+    target["dag"]["deadline"] = [after]
+    assert build_serialized_dag_diff(base_data=base, target_data=target)["changes"] == []
+
+
 def test_build_diff_preserves_order_sensitive_string_lists() -> None:
     base = _build_payload(tasks=[])
     target = _build_payload(tasks=[])

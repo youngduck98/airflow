@@ -256,16 +256,22 @@ def encode_deadline_alert(d: DeadlineAlert | SerializedDeadlineAlert) -> dict[st
     """
     from airflow.sdk.serde import serialize
 
-    return {
+    if not isinstance(d, SerializedDeadlineAlert):
+        callback = serialize(d.callback)
+        run_types = getattr(d, "_run_type_filter", None)
+    else:
+        callback = _encode_decoded_deadline_callback(d.callback)
+        run_types = d.run_type_filter
+
+    data = {
         "name": d.name,
         "reference": encode_deadline_reference(d.reference),
         "interval": serialize(d.interval),
-        "callback": (
-            _encode_decoded_deadline_callback(d.callback)
-            if isinstance(d, SerializedDeadlineAlert)
-            else serialize(d.callback)
-        ),
+        "callback": callback,
     }
+    if run_types is not None:
+        data["run_type_filter"] = sorted(run_types)
+    return data
 
 
 def _encode_decoded_deadline_callback(callback: Any) -> dict[str, Any]:

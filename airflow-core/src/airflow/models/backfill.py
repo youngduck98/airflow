@@ -631,6 +631,7 @@ def _handle_clear_run(
     from sqlalchemy.sql import update
 
     from airflow.models import DagRun
+    from airflow.models.taskinstance import update_deadlines_on_clear
     from airflow.utils.state import DagRunState
     from airflow.utils.types import DagRunType
 
@@ -648,13 +649,16 @@ def _handle_clear_run(
     if dag_run_conf is not None:
         stmt = stmt.values(conf=dag_run_conf)
     session.execute(stmt)
-    dag.clear(
+    cleared = dag.clear(
         run_id=dr.run_id,
         dag_run_state=DagRunState.QUEUED,
         session=session,
         dry_run=False,
         run_on_latest_version=run_on_latest,
     )
+    if cleared == 0:
+        # The run type changed even though no task instances went through the clear path.
+        update_deadlines_on_clear(dr, session=session, recalculate_queued=False)
     session.add(
         BackfillDagRun(
             backfill_id=backfill_id,

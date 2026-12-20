@@ -1096,6 +1096,43 @@ class TestSerializedDagModel:
         assert new_serdag.dag_hash != orig_serdag.dag_hash
         assert new_alert.interval["__data__"] == 600.0
 
+    def test_deadline_filter_preserves_uuid_until_membership_changes(self, testing_dag_bundle, session):
+        alert = DeadlineAlert(
+            reference=DeadlineReference.DAGRUN_QUEUED_AT,
+            interval=timedelta(minutes=5),
+            callback=AsyncCallback(empty_callback_for_deadline),
+        )
+        alert._set_run_type_filter(["scheduled", "manual"])
+        dag = DAG("filter_version", deadline=alert)
+        EmptyOperator(task_id="task", dag=dag)
+        scheduler_dag = sync_dag_to_db(dag, session=session)
+        scheduler_dag.create_dagrun(
+            run_id="original",
+            run_after=DEFAULT_DATE,
+            state=DagRunState.QUEUED,
+            logical_date=DEFAULT_DATE,
+            triggered_by=DagRunTriggeredByType.TEST,
+            run_type=DagRunType.MANUAL,
+            session=session,
+        )
+        session.flush()
+        original = session.scalars(select(SDM).where(SDM.dag_id == dag.dag_id)).one()
+        alert._set_run_type_filter(["manual", "scheduled", "manual"])
+        lazy = LazyDeserializedDAG.from_dag(dag)
+        assert not SDM.write_dag(lazy, bundle_name="testing", session=session)
+        assert not SDM.write_dag(
+            lazy.model_copy(update={"data": original.data}), bundle_name="testing", session=session
+        )
+
+        alert._set_run_type_filter(["scheduled"])
+        assert SDM.write_dag(LazyDeserializedDAG.from_dag(dag), bundle_name="testing", session=session)
+        session.flush()
+        alerts = session.scalars(
+            select(DAM).join(SDM).where(SDM.dag_id == dag.dag_id).order_by(SDM.created_at)
+        ).all()
+        assert [a.run_type_filter for a in alerts] == [["manual", "scheduled"], ["scheduled"]]
+        assert str(alerts[0].id) == original.data["dag"]["deadline"][0]
+
     def test_deadline_name_change_updates_db_and_returns_true(self, testing_dag_bundle, session):
         """Name-only deadline change: UUID reused, DB row updated, write_dag returns True."""
         dag_id = "test_deadline_name_change"

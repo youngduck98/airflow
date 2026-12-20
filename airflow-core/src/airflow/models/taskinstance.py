@@ -73,6 +73,7 @@ from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import (
     Mapped,
     Session,
+    joinedload,
     lazyload,
     mapped_column,
     reconstructor,
@@ -106,6 +107,7 @@ from airflow.models.asset import (
     TaskOutletAssetReference,
 )
 from airflow.models.base import Base, StringID
+from airflow.models.callback import Callback
 from airflow.models.dag_version import DagVersion
 from airflow.models.dagbag import DBDagBag
 from airflow.models.deadline import (
@@ -115,7 +117,7 @@ from airflow.models.deadline import (
     Deadline,
     ReferenceModels,
 )
-from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel
+from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel, is_applicable_to_run_type
 from airflow.models.dynamic_region import (
     SENTINEL_REGION_ID,
     DynamicRegion,
@@ -331,38 +333,42 @@ def _add_and_prime_mapped_ti(
     set_committed_value(ti, "dag_run", dag_run)
 
 
-def _recalculate_dagrun_queued_at_deadlines(dagrun: DagRun, *, session: Session) -> None:
-    """
-    Recalculate deadline times for deadlines that reference dagrun.queued_at.
+def update_deadlines_on_clear(dagrun: DagRun, *, session: Session, recalculate_queued: bool = True) -> None:
+    """Remove excluded pending deadlines and re-anchor queued ones when queued_at changes."""
+    queued_reference = or_(
+        DeadlineAlertModel.reference[EVALUATION_TIMING_FIELD].as_string() == DAGRUN_QUEUED_TIMING,
+        # Alerts serialized before the timing was persisted only identify the built-in
+        # queued reference by name.
+        DeadlineAlertModel.reference[ReferenceModels.REFERENCE_TYPE_FIELD].as_string()
+        == ReferenceModels.DagRunQueuedAtDeadline.__name__,
+    )
+    if not recalculate_queued:
+        queued_reference = false()
 
-    :param dagrun: The DagRun whose deadlines should be recalculated
-    :param session: Database session
-
-    :meta private:
-    """
-    results = session.execute(
-        select(Deadline, DeadlineAlertModel)
+    stmt = (
+        select(Deadline, DeadlineAlertModel, queued_reference)
         .join(DeadlineAlertModel, Deadline.deadline_alert_id == DeadlineAlertModel.id)
+        .options(joinedload(Deadline.callback, innerjoin=True).load_only(Callback.id))
         .where(
             Deadline.dagrun_id == dagrun.id,
             Deadline.missed == false(),
-            or_(
-                DeadlineAlertModel.reference[EVALUATION_TIMING_FIELD].as_string() == DAGRUN_QUEUED_TIMING,
-                # Alerts serialized before the timing was persisted only identify the built-in
-                # queued reference by name.
-                DeadlineAlertModel.reference[ReferenceModels.REFERENCE_TYPE_FIELD].as_string()
-                == ReferenceModels.DagRunQueuedAtDeadline.__name__,
-            ),
+            or_(queued_reference, DeadlineAlertModel.run_type_filter.is_not(None)),
         )
-    ).all()
-
+    )
+    # Serialize deletion with the scheduler claiming a missed deadline and its callback.
+    results = session.execute(with_row_locks(stmt, session=session, of=Deadline, key_share=False)).all()
     if not results:
         return
 
     # Local import to avoid a circular import between models and serialization.
     from airflow.serialization.decoders import decode_deadline_alert_model, resolve_deadline_alert_interval
 
-    for deadline, deadline_alert in results:
+    for deadline, deadline_alert, is_queued in results:
+        if not is_applicable_to_run_type(deadline_alert.run_type_filter, dagrun.run_type):
+            session.delete(deadline)
+            continue
+        if not is_queued:
+            continue
         try:
             decoded_alert = decode_deadline_alert_model(deadline_alert)
             interval = resolve_deadline_alert_interval(decoded_alert, session=session)
@@ -694,7 +700,7 @@ def clear_task_instances(
                     parent_context=parent_trace_context(dr.conf),
                 )
 
-                _recalculate_dagrun_queued_at_deadlines(dr, session=session)
+                update_deadlines_on_clear(dr, session=session)
 
                 if was_finished:
                     if dag_run_state == DagRunState.QUEUED:

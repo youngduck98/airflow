@@ -95,10 +95,11 @@ from airflow.sdk.definitions._internal.loop import create_loop
 from airflow.sdk.definitions._internal.templater import NativeEnvironment, SandboxedEnvironment
 from airflow.sdk.definitions.asset import Asset, AssetAlias, AssetAll, AssetAny
 from airflow.sdk.definitions.callback import AsyncCallback
-from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference
+from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference, VariableInterval
 from airflow.sdk.definitions.param import Param
 from airflow.sdk.exceptions import TaskAwaitingInput
 from airflow.sdk.execution_time.hitl import upsert_hitl_detail
+from airflow.serialization.definitions import dag as serialized_dag_definitions
 from airflow.serialization.definitions.dag import SerializedDAG
 from airflow.serialization.encoders import coerce_to_core_timetable
 from airflow.serialization.serialized_objects import LazyDeserializedDAG
@@ -3009,6 +3010,44 @@ my_postgres_conn:
 
         assert len(dr.deadlines) == 1
         assert dr.deadlines[0].deadline_time == getattr(dr, reference_column, DEFAULT_DATE) + interval
+
+    @pytest.mark.need_serialized_dag
+    @pytest.mark.parametrize("state", [DagRunState.QUEUED, DagRunState.RUNNING])
+    def test_dagrun_filters_deadlines_before_evaluation(self, testing_dag_bundle, session, state, mocker):
+        included = DeadlineAlert(
+            reference=DeadlineReference.DAGRUN_LOGICAL_DATE,
+            interval=timedelta(minutes=5),
+            callback=AsyncCallback(empty_callback_for_deadline),
+            name="included",
+        )
+        included._set_run_type_filter(["manual", "backfill"])
+        alerts = [included]
+        for reference in (
+            DeadlineReference.DAGRUN_LOGICAL_DATE,
+            DeadlineReference.DAGRUN_QUEUED_AT,
+            DeadlineReference.DAGRUN_EXECUTION_STARTED,
+        ):
+            excluded = DeadlineAlert(
+                reference, VariableInterval("missing"), AsyncCallback(empty_callback_for_deadline)
+            )
+            excluded._set_run_type_filter(["scheduled"])
+            alerts.append(excluded)
+        dag = DAG("filter_before_evaluation", schedule="@daily", deadline=alerts)
+        scheduler_dag = sync_dag_to_db(dag, session=session)
+        decode = mocker.spy(serialized_dag_definitions, "decode_deadline_alert")
+        dr = scheduler_dag.create_dagrun(
+            run_id="backfill__filtered",
+            run_type=DagRunType.BACKFILL_JOB,
+            state=state,
+            logical_date=TEST_DATE,
+            run_after=TEST_DATE,
+            start_date=TEST_DATE if state == DagRunState.RUNNING else None,
+            triggered_by=DagRunTriggeredByType.TEST,
+            session=session,
+        )
+        session.flush()
+        decode.assert_called_once()
+        assert [d.deadline_alert.name for d in dr.deadlines] == ["included"]
 
     def test_dag_with_multiple_deadlines(self, testing_dag_bundle, session):
         """Test that a Dag with multiple deadlines stores all deadlines and persists on re-serialization."""

@@ -27,12 +27,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from airflow._shared.timezones import timezone
 from airflow.models import Base
-from airflow.serialization.definitions.deadline import SerializedReferenceModels
+from airflow.serialization.definitions.deadline import DeadlineAlertFields, SerializedReferenceModels
 from airflow.utils.session import NEW_SESSION, provide_session
 from airflow.utils.sqlalchemy import UtcDateTime
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
+
+
+def is_applicable_to_run_type(run_type_filter: list[str] | None, run_type: str) -> bool:
+    """Include all current and future Dag run types when no filter is specified."""
+    return run_type_filter is None or run_type in run_type_filter
 
 
 class DeadlineAlert(Base):
@@ -52,6 +57,7 @@ class DeadlineAlert(Base):
     reference: Mapped[dict] = mapped_column(JSON, nullable=False)
     interval: Mapped[dict] = mapped_column(JSON, nullable=False)
     callback_def: Mapped[dict] = mapped_column(JSON, nullable=False)
+    run_type_filter: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
     def __repr__(self):
 
@@ -85,14 +91,27 @@ class DeadlineAlert(Base):
             f"callback={self.callback_def}"
         )
 
+    def get_definition(self) -> dict:
+        """Restore the inline alert definition behind a serialized Dag's UUID."""
+        definition: dict = {
+            DeadlineAlertFields.NAME: self.name,
+            DeadlineAlertFields.REFERENCE: self.reference,
+            DeadlineAlertFields.INTERVAL: self.interval,
+            DeadlineAlertFields.CALLBACK: self.callback_def,
+        }
+        if self.run_type_filter is not None:
+            definition[DeadlineAlertFields.RUN_TYPE_FILTER] = self.run_type_filter
+        return definition
+
     def matches_definition(self, other: DeadlineAlert) -> bool:
-        """Check if two DeadlineAlerts share the same reference, interval, and callback definition."""
+        """Check whether two alerts have the same definition, ignoring their names."""
         if not isinstance(other, DeadlineAlert):
             return NotImplemented
         return (
             self.reference == other.reference
             and self.interval == other.interval
             and self.callback_def == other.callback_def
+            and self.run_type_filter == other.run_type_filter
         )
 
     @property

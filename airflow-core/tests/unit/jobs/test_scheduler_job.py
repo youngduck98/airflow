@@ -10416,6 +10416,12 @@ class TestSchedulerJob:
         started_at = queued_at + timedelta(minutes=10)
         interval = timedelta(minutes=30)
         decode_alert = mocker.spy(serialized_dag_definitions, "decode_deadline_alert")
+        scheduled_only = SDKDeadlineAlert(
+            reference=DeadlineReference.DAGRUN_EXECUTION_STARTED,
+            interval=interval,
+            callback=AsyncCallback("classpath.notify"),
+        )
+        scheduled_only._set_run_type_filter(["scheduled"])
 
         with time_machine.travel(queued_at, tick=False):
             with DAG(
@@ -10432,7 +10438,8 @@ class TestSchedulerJob:
                         DeadlineReference.DAGRUN_QUEUED_AT,
                         DeadlineReference.DAGRUN_EXECUTION_STARTED,
                     )
-                ],
+                ]
+                + [scheduled_only],
             ) as dag:
                 EmptyOperator(task_id="task")
 

@@ -328,7 +328,11 @@ class TestDagVersionGetDiff:
         bundle_name = "version_diff_deadlines"
 
         def create_versions(
-            *, name="completion", target_interval=timedelta(minutes=5), target_callback_kwargs=None
+            *,
+            name="completion",
+            target_interval=timedelta(minutes=5),
+            target_callback_kwargs=None,
+            target_run_types=None,
         ):
             definitions = []
             for version_number in (1, 2):
@@ -345,6 +349,8 @@ class TestDagVersionGetDiff:
                         ),
                     ),
                 )
+                if version_number == 2:
+                    deadline._set_run_type_filter(target_run_types)
                 definitions.append(encode_deadline_alert(deadline))
                 with DAG(dag_id, deadline=deadline) as dag:
                     for task_number in range(version_number):
@@ -583,13 +589,14 @@ class TestDagVersionGetDiff:
         assert result["values"] == {"status": "unavailable"}
 
     @pytest.mark.parametrize("values_status", ["unavailable", "available"])
-    @pytest.mark.parametrize("changed_field", [None, "interval", "callback"])
+    @pytest.mark.parametrize("changed_field", [None, "interval", "callback", "run_type_filter"])
     def test_compares_stored_deadline_definitions(
         self, create_deadline_versions, session, values_status, changed_field
     ):
         dag_id, definitions = create_deadline_versions(
             target_interval=timedelta(minutes=10 if changed_field == "interval" else 5),
             target_callback_kwargs={"message": "changed"} if changed_field == "callback" else None,
+            target_run_types={"scheduled"} if changed_field == "run_type_filter" else None,
         )
         versions = [DagVersion.get_version(dag_id, number, session=session) for number in (1, 2)]
         stored_payloads = [copy.deepcopy(version.serialized_dag.data) for version in versions]
@@ -655,7 +662,7 @@ class TestDagVersionGetDiff:
             assert result["unavailable_reason"] == expected_reason
 
     @pytest.mark.parametrize("inline_format", ["plain", "wrapped", "legacy"])
-    @pytest.mark.parametrize("changed_field", [None, "interval", "callback"])
+    @pytest.mark.parametrize("changed_field", [None, "interval", "callback", "run_type_filter"])
     def test_compares_inline_and_referenced_deadline_definitions(
         self, create_deadline_versions, session, inline_format, changed_field
     ):
@@ -663,6 +670,7 @@ class TestDagVersionGetDiff:
             name=None if inline_format == "legacy" else "completion",
             target_interval=timedelta(minutes=10 if changed_field == "interval" else 5),
             target_callback_kwargs={"message": "changed"} if changed_field == "callback" else None,
+            target_run_types={"scheduled"} if changed_field == "run_type_filter" else None,
         )
         base = DagVersion.get_version(dag_id, 1, session=session).serialized_dag
         inline_data = copy.deepcopy(base.data)

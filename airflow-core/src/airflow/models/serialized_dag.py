@@ -469,14 +469,7 @@ class SerializedDagModel(Base):
                 continue
             if (alert := alerts.get(deadline)) is None:
                 raise ValueError(f"Deadline alert {deadline} is not stored for this Dag")
-            definitions.append(
-                {
-                    DeadlineAlertFields.NAME: alert.name,
-                    DeadlineAlertFields.REFERENCE: alert.reference,
-                    DeadlineAlertFields.INTERVAL: alert.interval,
-                    DeadlineAlertFields.CALLBACK: alert.callback_def,
-                }
-            )
+            definitions.append(alert.get_definition())
         return definitions
 
     @classmethod
@@ -515,6 +508,7 @@ class SerializedDagModel(Base):
                 all(new_reference.get(field) == value for field, value in existing.reference.items())
                 and deadline_data[DeadlineAlertFields.INTERVAL] == existing.interval
                 and deadline_data[DeadlineAlertFields.CALLBACK] == existing.callback_def
+                and deadline_data.get(DeadlineAlertFields.RUN_TYPE_FILTER) == existing.run_type_filter
             )
 
         if len(existing_deadline_uuids) != len(new_deadline_data):
@@ -587,6 +581,7 @@ class SerializedDagModel(Base):
                 reference=deadline_data[DeadlineAlertFields.REFERENCE],
                 interval=deadline_data[DeadlineAlertFields.INTERVAL],
                 callback_def=deadline_data[DeadlineAlertFields.CALLBACK],
+                run_type_filter=deadline_data.get(DeadlineAlertFields.RUN_TYPE_FILTER),
             )
             serialized_dag.deadline_alerts.append(alert)
 
