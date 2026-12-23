@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 
 
 def is_applicable_to_run_type(run_type_filter: list[str] | None, run_type: str) -> bool:
-    """Include all current and future Dag run types when no filter is specified."""
     return run_type_filter is None or run_type in run_type_filter
 
 
@@ -92,16 +91,13 @@ class DeadlineAlert(Base):
         )
 
     def get_definition(self) -> dict:
-        """Restore the inline alert definition behind a serialized Dag's UUID."""
-        definition: dict = {
+        return {
             DeadlineAlertFields.NAME: self.name,
             DeadlineAlertFields.REFERENCE: self.reference,
             DeadlineAlertFields.INTERVAL: self.interval,
             DeadlineAlertFields.CALLBACK: self.callback_def,
+            DeadlineAlertFields.RUN_TYPE_FILTER: self.run_type_filter,
         }
-        if self.run_type_filter is not None:
-            definition[DeadlineAlertFields.RUN_TYPE_FILTER] = self.run_type_filter
-        return definition
 
     def matches_definition(self, other: DeadlineAlert) -> bool:
         """Check whether two alerts have the same definition, ignoring their names."""

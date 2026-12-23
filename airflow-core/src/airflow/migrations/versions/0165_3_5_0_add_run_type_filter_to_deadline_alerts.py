@@ -40,7 +40,6 @@ airflow_version = "3.5.0"
 
 
 def upgrade():
-    """Add the optional run type filter."""
     op.add_column("deadline_alert", sa.Column("run_type_filter", sa.JSON(none_as_null=True), nullable=True))
 
 

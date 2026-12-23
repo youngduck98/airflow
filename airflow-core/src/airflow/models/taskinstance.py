@@ -334,7 +334,6 @@ def _add_and_prime_mapped_ti(
 
 
 def update_deadlines_on_clear(dagrun: DagRun, *, session: Session, recalculate_queued: bool = True) -> None:
-    """Remove excluded pending deadlines and re-anchor queued ones when queued_at changes."""
     queued_reference = or_(
         DeadlineAlertModel.reference[EVALUATION_TIMING_FIELD].as_string() == DAGRUN_QUEUED_TIMING,
         # Alerts serialized before the timing was persisted only identify the built-in
