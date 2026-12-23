@@ -650,7 +650,8 @@ def _handle_clear_run(
         stmt = stmt.values(conf=dag_run_conf)
     session.execute(stmt)
     Deadline.prune_excluded_deadlines(dr, session=session)
-    # Autoflush is disabled. Clear must not recalculate deadlines just marked for deletion.
+    # Airflow disables autoflush by default, so flush pending deletions
+    # to prevent dag.clear() from recalculating excluded deadlines.
     session.flush()
     dag.clear(
         run_id=dr.run_id,
