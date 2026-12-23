@@ -100,14 +100,13 @@ class DeadlineAlert(Base):
         }
 
     def matches_definition(self, other: DeadlineAlert) -> bool:
-        """Check whether two alerts have the same definition, ignoring their names."""
+        """Check if two DeadlineAlerts share the same reference, interval, and callback definition."""
         if not isinstance(other, DeadlineAlert):
             return NotImplemented
         return (
             self.reference == other.reference
             and self.interval == other.interval
             and self.callback_def == other.callback_def
-            and self.run_type_filter == other.run_type_filter
         )
 
     @property
