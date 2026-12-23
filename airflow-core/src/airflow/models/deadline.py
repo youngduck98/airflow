@@ -288,7 +288,8 @@ class Deadline(Base):
                 DeadlineAlertModel.run_type_filter.is_not(None),
             )
         )
-        # The scheduler claims the same rows before queueing their callbacks.
+        # Lock deadlines to prevent a race with the scheduler that could
+        # cause us to delete callbacks it has already queued.
         stmt = with_row_locks(stmt, session=session, of=cls, key_share=False)
         for deadline, run_type_filter in session.execute(stmt):
             if not is_applicable_to_run_type(run_type_filter, dagrun.run_type):
