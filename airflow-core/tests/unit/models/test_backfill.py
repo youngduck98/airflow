@@ -52,11 +52,11 @@ from airflow.models.backfill import (
     _handle_clear_run,
 )
 from airflow.models.callback import Callback
-from airflow.models.deadline import Deadline
 from airflow.providers.standard.operators.python import PythonOperator
 from airflow.sdk import DAG, Asset, CronPartitionTimetable, Param, PartitionedAssetTimetable
 from airflow.sdk.definitions.callback import AsyncCallback
 from airflow.sdk.definitions.deadline import DeadlineAlert, DeadlineReference
+from airflow.serialization import decoders
 from airflow.settings import get_policy_plugin_manager
 from airflow.ti_deps.dep_context import DepContext
 from airflow.timetables.base import DagRunInfo, DataInterval
@@ -861,13 +861,19 @@ def test_reprocessed_dag_run_mutation_hook_sees_backfill(mock_hook, dag_maker, s
 
 @pytest.mark.parametrize("has_tasks", [True, False])
 @time_machine.travel("2021-02-01", tick=False)
-def test_backfill_prunes_only_excluded_deadlines(testing_dag_bundle, session, has_tasks):
+def test_backfill_prunes_only_excluded_deadlines(testing_dag_bundle, session, has_tasks, mocker):
     logical_date = timezone.parse("2021-01-03")
     interval = timedelta(hours=1)
     alerts = []
-    for name, run_types in (("scheduled", ["scheduled"]), ("both", ["scheduled", "backfill"])):
+    for name, reference, run_types in (
+        ("queued", DeadlineReference.DAGRUN_QUEUED_AT, ["scheduled"]),
+        ("logical", DeadlineReference.DAGRUN_LOGICAL_DATE, ["scheduled"]),
+        ("missed", DeadlineReference.FIXED_DATETIME(logical_date), ["scheduled"]),
+        ("both", DeadlineReference.DAGRUN_QUEUED_AT, ["scheduled", "backfill"]),
+        ("unfiltered", DeadlineReference.DAGRUN_LOGICAL_DATE, None),
+    ):
         alert = DeadlineAlert(
-            reference=DeadlineReference.DAGRUN_QUEUED_AT,
+            reference=reference,
             interval=interval,
             callback=AsyncCallback("classpath.notify"),
             name=name,
@@ -894,9 +900,10 @@ def test_backfill_prunes_only_excluded_deadlines(testing_dag_bundle, session, ha
     for deadline in dr.deadlines:
         deadline.deadline_time = logical_date + interval
     deadlines = {d.deadline_alert.name: d for d in dr.deadlines}
-    excluded_id = deadlines["scheduled"].id
-    callback_id = deadlines["scheduled"].callback_id
-    kept_id = deadlines["both"].id
+    deadlines["missed"].missed = True
+    kept_ids = {deadlines[name].id for name in ("both", "missed", "unfiltered")}
+    callback_ids = {d.callback_id for d in deadlines.values()}
+    kept_callbacks = {d.callback_id for d in deadlines.values() if d.id in kept_ids}
     backfill = Backfill(
         dag_id=dag.dag_id,
         from_date=logical_date,
@@ -907,6 +914,7 @@ def test_backfill_prunes_only_excluded_deadlines(testing_dag_bundle, session, ha
     )
     session.add(backfill)
     session.flush()
+    decode = mocker.spy(decoders, "decode_deadline_alert_model")
     _handle_clear_run(
         session=session,
         dag=scheduler_dag,
@@ -918,11 +926,14 @@ def test_backfill_prunes_only_excluded_deadlines(testing_dag_bundle, session, ha
     session.flush()
     session.expire_all()
     assert dr.run_type == DagRunType.BACKFILL_JOB
-    assert session.get(Deadline, excluded_id) is None
-    assert session.get(Callback, callback_id) is None
-    assert [d.id for d in dr.deadlines] == [kept_id]
-    assert dr.deadlines[0].deadline_time == dr.queued_at + interval
+    assert {d.id for d in dr.deadlines} == kept_ids
+    assert set(session.scalars(select(Callback.id).where(Callback.id.in_(callback_ids)))) == kept_callbacks
+    assert deadlines["both"].deadline_time == dr.queued_at + interval
     assert (dr.queued_at != logical_date) == has_tasks
+    if has_tasks:
+        decode.assert_called_once_with(deadlines["both"].deadline_alert)
+    else:
+        decode.assert_not_called()
 
 
 def test_backfill_rejects_invalid_conf(dag_maker, session):

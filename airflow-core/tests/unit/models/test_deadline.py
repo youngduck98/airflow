@@ -29,9 +29,10 @@ from sqlalchemy import select
 
 from airflow.executors.workloads.callback import DEADLINE_CONTEXT_KEY
 from airflow.models import DagRun
+from airflow.models.callback import Callback
 from airflow.models.deadline import Deadline, ReferenceModels
 from airflow.providers.standard.operators.empty import EmptyOperator
-from airflow.sdk import timezone
+from airflow.sdk import DAG, timezone
 from airflow.sdk.definitions.callback import AsyncCallback, SyncCallback
 from airflow.sdk.definitions.deadline import (
     DAGRUN_CREATED_TIMING,
@@ -42,16 +43,22 @@ from airflow.sdk.definitions.deadline import (
     DagRunExecutionStartedDeadline,
     DagRunLogicalDateDeadline,
     DagRunQueuedAtDeadline,
+    DeadlineAlert,
     DeadlineReference,
     FixedDatetimeDeadline,
     deadline_reference,
 )
 from airflow.sdk.exceptions import RemovedInAirflow4Warning
 from airflow.serialization.definitions.deadline import SerializedReferenceModels
+from airflow.utils.session import create_session
+from airflow.utils.sqlalchemy import with_row_locks
 from airflow.utils.state import DagRunState
+from airflow.utils.types import DagRunTriggeredByType, DagRunType
 
 from tests_common.test_utils import db
+from tests_common.test_utils.asserts import assert_queries_count
 from tests_common.test_utils.config import conf_vars
+from tests_common.test_utils.dag import sync_dag_to_db
 from unit.models import DEFAULT_DATE
 
 if TYPE_CHECKING:
@@ -134,6 +141,52 @@ class TestDeadline:
     @staticmethod
     def teardown_method():
         _clean_db()
+
+    def test_prune_excluded_deadlines_locks_rows_and_preserves_claimed_callbacks(
+        self, testing_dag_bundle, session
+    ):
+        if session.get_bind().dialect.name == "sqlite":
+            pytest.skip("SQLite does not support SKIP LOCKED")
+
+        alerts = []
+        for reference in (DeadlineReference.DAGRUN_LOGICAL_DATE, DeadlineReference.DAGRUN_EXECUTION_STARTED):
+            alert = DeadlineAlert(reference, timedelta(hours=1), TEST_SYNC_CALLBACK)
+            alert._set_run_type_filter(["scheduled"])
+            alerts.append(alert)
+        with DAG(DAG_ID, schedule="@daily", deadline=alerts) as dag:
+            EmptyOperator(task_id="task")
+        scheduler_dag = sync_dag_to_db(dag, session=session)
+        run = scheduler_dag.create_dagrun(
+            run_id="scheduled__original",
+            run_type=DagRunType.SCHEDULED,
+            state=DagRunState.RUNNING,
+            logical_date=DEFAULT_DATE,
+            run_after=DEFAULT_DATE,
+            start_date=DEFAULT_DATE,
+            triggered_by=DagRunTriggeredByType.TEST,
+            session=session,
+        )
+        run.run_type = DagRunType.BACKFILL_JOB
+        session.commit()
+        assert len(run.deadlines) == 2
+
+        claim = select(Deadline).where(Deadline.dagrun_id == run.id, ~Deadline.missed)
+        with create_session(scoped=False) as scheduler:
+            missed = scheduler.scalars(claim).first()
+            missed.handle_miss(scheduler)
+            missed_id, callback_id = missed.id, missed.callback_id
+
+        with assert_queries_count(1):
+            Deadline.prune_excluded_deadlines(run, session=session)
+        with create_session(scoped=False) as scheduler:
+            available = with_row_locks(
+                claim, of=Deadline, session=scheduler, skip_locked=True, key_share=False
+            )
+            assert not scheduler.scalars(available).all()
+        session.flush()
+        session.expire_all()
+        assert [d.id for d in run.deadlines] == [missed_id]
+        assert session.get(Callback, callback_id) is not None
 
     @pytest.mark.parametrize(
         "conditions",

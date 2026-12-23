@@ -28,7 +28,7 @@ from uuid import UUID
 
 import uuid6
 from sqlalchemy import Boolean, ForeignKey, Index, Integer, Uuid, and_, false, func, select, text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, joinedload, mapped_column, relationship
 
 from airflow._shared.observability.metrics import stats
 from airflow._shared.timezones import timezone
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql import ColumnElement
 
     from airflow.models.callback import CallbackDefinitionProtocol
+    from airflow.models.dagrun import DagRun
     from airflow.models.deadline_alert import DeadlineAlert
 
 
@@ -271,6 +272,29 @@ class Deadline(Base):
         return deleted_count
 
     @classmethod
+    def prune_excluded_deadlines(cls, dagrun: DagRun, *, session: Session) -> None:
+        from airflow.models.deadline_alert import (
+            DeadlineAlert as DeadlineAlertModel,
+            is_applicable_to_run_type,
+        )
+
+        stmt = (
+            select(cls, DeadlineAlertModel.run_type_filter)
+            .join(cls.deadline_alert)
+            .options(joinedload(cls.callback, innerjoin=True).load_only(Callback.id))
+            .where(
+                cls.dagrun_id == dagrun.id,
+                cls.missed == false(),
+                DeadlineAlertModel.run_type_filter.is_not(None),
+            )
+        )
+        # The scheduler claims the same rows before queueing their callbacks.
+        stmt = with_row_locks(stmt, session=session, of=cls, key_share=False)
+        for deadline, run_type_filter in session.execute(stmt):
+            if not is_applicable_to_run_type(run_type_filter, dagrun.run_type):
+                session.delete(deadline)
+
+    @classmethod
     def remove_pending_execution_started_deadlines(cls, dagrun_id: int, *, session: Session) -> None:
         """Remove pending execution-start deadlines for a DagRun."""
         from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel
@@ -293,8 +317,7 @@ class Deadline(Base):
         )
 
         for deadline in session.scalars(stmt).all():
-            if deadline not in session.deleted:
-                session.delete(deadline)
+            session.delete(deadline)
 
     def handle_miss(self, session: Session):
         """Handle a missed deadline by queueing the callback."""
