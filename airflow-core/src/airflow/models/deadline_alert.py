@@ -27,12 +27,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from airflow._shared.timezones import timezone
 from airflow.models import Base
-from airflow.serialization.definitions.deadline import SerializedReferenceModels
+from airflow.serialization.definitions.deadline import DeadlineAlertFields, SerializedReferenceModels
 from airflow.utils.session import NEW_SESSION, provide_session
 from airflow.utils.sqlalchemy import UtcDateTime
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
+
+
+def is_applicable_to_run_type(run_type_filter: list[str] | None, run_type: str) -> bool:
+    return run_type_filter is None or run_type in run_type_filter
 
 
 class DeadlineAlert(Base):
@@ -52,6 +56,7 @@ class DeadlineAlert(Base):
     reference: Mapped[dict] = mapped_column(JSON, nullable=False)
     interval: Mapped[dict] = mapped_column(JSON, nullable=False)
     callback_def: Mapped[dict] = mapped_column(JSON, nullable=False)
+    run_type_filter: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), nullable=True)
 
     def __repr__(self):
 
@@ -84,6 +89,15 @@ class DeadlineAlert(Base):
             f"interval={interval_display}, "
             f"callback={self.callback_def}"
         )
+
+    def get_definition(self) -> dict:
+        return {
+            DeadlineAlertFields.NAME: self.name,
+            DeadlineAlertFields.REFERENCE: self.reference,
+            DeadlineAlertFields.INTERVAL: self.interval,
+            DeadlineAlertFields.CALLBACK: self.callback_def,
+            DeadlineAlertFields.RUN_TYPE_FILTER: self.run_type_filter,
+        }
 
     def matches_definition(self, other: DeadlineAlert) -> bool:
         """Check if two DeadlineAlerts share the same reference, interval, and callback definition."""

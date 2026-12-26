@@ -118,6 +118,7 @@ from airflow.sdk.definitions.deadline import (
     DAGRUN_CREATED_TIMING,
     DAGRUN_QUEUED_TIMING,
     BaseDeadlineReference,
+    DeadlineAlert,
     DeadlineReference,
     VariableInterval,
 )
@@ -6108,6 +6109,55 @@ def test_when_runtime_partition_keys_and_downstreams_listening_then_tables_popul
 async def empty_callback_for_deadline():
     """Used in deadline tests to confirm that Deadlines and DeadlineAlerts function correctly."""
     pass
+
+
+@pytest.mark.parametrize("use_latest", [False, True])
+def test_clear_filters_new_execution_deadlines_by_selected_version(testing_dag_bundle, session, use_latest):
+    def write_version(run_type):
+        alerts = []
+        for name, reference in (
+            ("created", DeadlineReference.DAGRUN_LOGICAL_DATE),
+            ("started", DeadlineReference.DAGRUN_EXECUTION_STARTED),
+        ):
+            alert = DeadlineAlert(
+                reference, datetime.timedelta(hours=1), AsyncCallback(empty_callback_for_deadline), name=name
+            )
+            alert._set_run_type_filter([run_type])
+            alerts.append(alert)
+        with DAG("clear_filtered_deadlines", schedule="@daily", deadline=alerts) as dag:
+            EmptyOperator(task_id="task")
+        return sync_dag_to_db(dag, session=session)
+
+    run = write_version("scheduled").create_dagrun(
+        run_id="scheduled__original",
+        run_type=DagRunType.SCHEDULED,
+        state=DagRunState.RUNNING,
+        logical_date=DEFAULT_DATE,
+        run_after=DEFAULT_DATE,
+        start_date=DEFAULT_DATE,
+        triggered_by=DagRunTriggeredByType.TEST,
+        session=session,
+    )
+    session.flush()
+    original = {d.deadline_alert.name: d.id for d in run.deadlines}
+    run.state = DagRunState.FAILED
+    session.flush()
+    write_version("backfill")
+    session.flush()
+
+    clear_task_instances(
+        run.task_instances,
+        session=session,
+        dag_run_state=DagRunState.RUNNING,
+        run_on_latest_version=use_latest,
+    )
+    session.expire_all()
+    current = {d.deadline_alert.name: d.id for d in run.deadlines}
+    assert current["created"] == original["created"]
+    if use_latest:
+        assert "started" not in current
+    else:
+        assert current["started"] != original["started"]
 
 
 @pytest.mark.parametrize(

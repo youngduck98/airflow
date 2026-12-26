@@ -28,7 +28,7 @@ from uuid import UUID
 
 import uuid6
 from sqlalchemy import Boolean, ForeignKey, Index, Integer, Uuid, and_, false, func, select, text
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, joinedload, mapped_column, relationship
 
 from airflow._shared.observability.metrics import stats
 from airflow._shared.timezones import timezone
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from sqlalchemy.sql import ColumnElement
 
     from airflow.models.callback import CallbackDefinitionProtocol
+    from airflow.models.dagrun import DagRun
     from airflow.models.deadline_alert import DeadlineAlert
 
 
@@ -269,6 +270,30 @@ class Deadline(Base):
             session.refresh(dagrun)
 
         return deleted_count
+
+    @classmethod
+    def prune_excluded_deadlines(cls, dagrun: DagRun, *, session: Session) -> None:
+        from airflow.models.deadline_alert import (
+            DeadlineAlert as DeadlineAlertModel,
+            is_applicable_to_run_type,
+        )
+
+        stmt = (
+            select(cls, DeadlineAlertModel.run_type_filter)
+            .join(cls.deadline_alert)
+            .options(joinedload(cls.callback, innerjoin=True).load_only(Callback.id))
+            .where(
+                cls.dagrun_id == dagrun.id,
+                cls.missed == false(),
+                DeadlineAlertModel.run_type_filter.is_not(None),
+            )
+        )
+        # Lock deadlines to prevent a race with the scheduler that could
+        # cause us to delete callbacks it has already queued.
+        stmt = with_row_locks(stmt, session=session, of=cls, key_share=False)
+        for deadline, run_type_filter in session.execute(stmt):
+            if not is_applicable_to_run_type(run_type_filter, dagrun.run_type):
+                session.delete(deadline)
 
     @classmethod
     def remove_pending_execution_started_deadlines(cls, dagrun_id: int, *, session: Session) -> None:

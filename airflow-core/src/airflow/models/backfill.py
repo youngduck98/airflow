@@ -631,6 +631,7 @@ def _handle_clear_run(
     from sqlalchemy.sql import update
 
     from airflow.models import DagRun
+    from airflow.models.deadline import Deadline
     from airflow.utils.state import DagRunState
     from airflow.utils.types import DagRunType
 
@@ -648,6 +649,10 @@ def _handle_clear_run(
     if dag_run_conf is not None:
         stmt = stmt.values(conf=dag_run_conf)
     session.execute(stmt)
+    Deadline.prune_excluded_deadlines(dr, session=session)
+    # Airflow disables autoflush by default, so flush pending deletions
+    # to prevent dag.clear() from recalculating excluded deadlines.
+    session.flush()
     dag.clear(
         run_id=dr.run_id,
         dag_run_state=DagRunState.QUEUED,

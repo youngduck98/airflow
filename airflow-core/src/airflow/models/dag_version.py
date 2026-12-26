@@ -382,15 +382,7 @@ def _get_serialized_diff_data(
         alert_id = _parse_alert_id(deadline)
         if alert_id is None or (alert := alerts.get(alert_id)) is None:
             return data, "deadline_alert_missing"
-        definitions.append(
-            # description is left out because no writer populates it, so it is always null.
-            {
-                "name": alert.name,
-                "reference": alert.reference,
-                "interval": alert.interval,
-                "callback": alert.callback_def,
-            }
-        )
+        definitions.append(alert.get_definition())
     # Stored UUIDs differ between versions even when the alert definitions are identical.
     return {**data, "dag": {**dag_data, "deadline": definitions}}, None
 

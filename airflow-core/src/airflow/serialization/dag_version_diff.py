@@ -885,6 +885,8 @@ def _canonicalize_value(value: Any, *, path: tuple[str, ...]) -> Any:
             if value.get("__type") == "deadline_alert":
                 value = value["__var"]
             value = {"name": None, **value}
+            if (run_types := value.pop("run_type_filter", None)) is not None:
+                value["run_type_filter"] = sorted(set(run_types))
             interval = value.get("interval")
             if isinstance(interval, (int, float)) and not isinstance(interval, bool):
                 # Diff schema v1 uses the SDK's version-2 timedelta encoding for legacy seconds.

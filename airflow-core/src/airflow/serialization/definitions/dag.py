@@ -54,7 +54,7 @@ from airflow.models.deadline import (
     EVALUATION_TIMING_FIELD,
     Deadline,
 )
-from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel
+from airflow.models.deadline_alert import DeadlineAlert as DeadlineAlertModel, is_applicable_to_run_type
 from airflow.models.task_coordinates import public_map_index_expression
 from airflow.models.tasklog import LogTemplate
 from airflow.serialization.decoders import (
@@ -804,6 +804,7 @@ class SerializedDAG:
                 DeadlineAlertModel.reference,
                 DeadlineAlertModel.interval,
                 DeadlineAlertModel.callback_def,
+                DeadlineAlertModel.run_type_filter,
             )
             .join(
                 SerializedDagModel,
@@ -829,19 +830,23 @@ class SerializedDAG:
         # and its instances detached, so nothing after this point may touch ORM state -- otherwise
         # the skip path raises DetachedInstanceError and takes the DagRun down anyway.
         run_id = orm_dagrun.run_id
+        run_type = orm_dagrun.run_type
         dagrun_id = orm_dagrun.id
         dagrun_dag_id = orm_dagrun.dag_id
         bundle_name = orm_dagrun.dag_model.bundle_name
 
-        for alert_id, alert_name, alert_reference, alert_interval, alert_callback_def in stored_alerts:
+        for alert in stored_alerts:
+            if not is_applicable_to_run_type(alert.run_type_filter, run_type):
+                continue
+
             # Deadline creation is best-effort. Catch per alert so one bad alert cannot starve the rest or abort the DagRun.
             try:
                 deserialized_deadline_alert = decode_deadline_alert(
                     {
-                        DeadlineAlertFields.NAME: alert_name,
-                        DeadlineAlertFields.REFERENCE: alert_reference,
-                        DeadlineAlertFields.INTERVAL: alert_interval,
-                        DeadlineAlertFields.CALLBACK: alert_callback_def,
+                        DeadlineAlertFields.NAME: alert.name,
+                        DeadlineAlertFields.REFERENCE: alert.reference,
+                        DeadlineAlertFields.INTERVAL: alert.interval,
+                        DeadlineAlertFields.CALLBACK: alert.callback_def,
                     }
                 )
                 interval = resolve_deadline_alert_interval(
@@ -867,7 +872,7 @@ class SerializedDAG:
                                 deadline_time=deadline_time,
                                 callback=deserialized_deadline_alert.callback,
                                 dagrun_id=dagrun_id,
-                                deadline_alert_id=alert_id,
+                                deadline_alert_id=alert.id,
                                 dag_id=dagrun_dag_id,
                                 bundle_name=bundle_name,
                             )
@@ -880,7 +885,7 @@ class SerializedDAG:
                             "skipping deadline alert because the deadline reference evaluated to None",
                             dag_id=dagrun_dag_id,
                             run_id=run_id,
-                            deadline_alert_id=alert_id,
+                            deadline_alert_id=alert.id,
                             reference_type=deserialized_deadline_alert.reference.reference_name,
                             required_dagrun_column=required_dagrun_column,
                         )
@@ -894,7 +899,7 @@ class SerializedDAG:
                     "skipping deadline alert because creating its deadline failed",
                     dag_id=dagrun_dag_id,
                     run_id=run_id,
-                    deadline_alert_id=alert_id,
+                    deadline_alert_id=alert.id,
                 )
                 stats.incr("deadline_alerts.deadline_creation_failed", tags=metrics_tags)
 
